@@ -15,7 +15,6 @@
 - 修复「定位文件」点击无反应：程序作为 Windows 服务运行在 Session 0，与用户桌面（Session 1）隔离，直接启动的 `explorer.exe` 窗口不可见。现通过 `WTSQueryUserToken` + `CreateProcessAsUser` 把资源管理器投递到交互式桌面会话（需服务以 LocalSystem 运行，并显式启用 `SeTcbPrivilege`）
 - 定位失败不再静默：后端区分「已在桌面显示」与「仅在不可见会话启动」，并把 `detail` 原因回传给前端提示条，避免用户只看到按钮无反应
 - 修复定位打开错误目录（如「文档」而非目标文件夹）：explorer 的 `/select,` 开关必须留在引号外、仅路径加引号；原先写成 `"/select,路径"` 会被当作单个参数，开关失效后退回默认目录。改用 `SysProcAttr.CmdLine` 精确拼装命令行，避免 `exec.Command` 对含空格参数整体加引号
-
 - 修复「导出型 HTML」文章白屏：部分工具导出的 HTML 把正文以 JS 字符串塞进 `marked.parse("...")`，页面本身只有空容器；此前安全策略移除全部 `<script>` 后必然全白。现在会提取脚本内嵌的 Markdown，交给正常的 Markdown 流程渲染（含 DOMPurify 清洗、代码高亮与右侧目录），静态 HTML 文章不受影响
 - 代码块语言标识归一化：` ```Plain Text `、` ```js ` 等标注此前会被 highlight.js 判为未注册语言并逐块告警、回退到较慢的自动探测；现统一映射到已注册语言，未知语言回退 `plaintext`
 
@@ -76,6 +75,9 @@
 - `POST /reload`：仅本机可触发的元信息快照热刷新
 
 ### 修复
+- 修复新增/改名/删除文章后必须重启服务才能看到：元信息快照原本只在启动与 `POST /reload` 时构建，现在读取目录树、feed、站点地图前会做一次轻量探测（比对条目路径、修改时间与大小），发现变化即自动重建；探测无变化时短路，且两次探测间约 0.7 秒节流
+- `/api/tree`、`/api/file` 增加 `Cache-Control: no-store`，避免浏览器或代理复用旧响应；前端拉取目录时使用 `cache: 'no-store'`
+- 浏览器切回页面（`visibilitychange` / `focus`）时自动同步侧边栏，路径集合未变化则不重绘，避免打断阅读位置
 - 修复「导出型 HTML」文章白屏：部分工具导出的 HTML 把正文以 JS 字符串塞进 `marked.parse("...")`，页面本身只有空容器；此前安全策略移除全部 `<script>` 后必然全白。现在会提取脚本内嵌的 Markdown，交给正常的 Markdown 流程渲染（含 DOMPurify 清洗、代码高亮与右侧目录），静态 HTML 文章不受影响
 - 代码块语言标识归一化：` ```Plain Text `、` ```js ` 等标注此前会被 highlight.js 判为未注册语言并逐块告警、回退到较慢的自动探测；现统一映射到已注册语言，未知语言回退 `plaintext`
 

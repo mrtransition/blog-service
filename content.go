@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"io/fs"
 	"os"
@@ -8,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,6 +31,8 @@ type Snapshot struct {
 	Articles  []ArticleMeta
 	Tree      []*TreeNode
 	Generated time.Time
+	// Fingerprint 是构建该快照时博客目录的存活指纹，用于判断磁盘是否已变化。
+	Fingerprint string
 }
 
 func (s *Snapshot) PublishedCount() int {
@@ -327,4 +332,51 @@ func makeSummary(body string, maxRunes int) string {
 		return string(runes[:maxRunes]) + "…"
 	}
 	return text
+}
+
+// diskFingerprint 计算博客目录的轻量指纹：只收集条目路径、修改时间与大小，
+// 不读取文件内容。
+//
+// 之所以不用周期性全量重扫：目录可能过千文件，每次请求都完整解析 frontmatter
+// 会把 CPU 与磁盘打满。指纹只做一次目录遍历，未变化时开销接近 stat 扫描。
+// 遍历失败（如目录被删除）时返回带错误标记的字符串，同样会触发重扫。
+func diskFingerprint(root string) string {
+	var b strings.Builder
+
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			// 单个条目不可读不影响整体判断，记录后继续。
+			b.WriteString(p)
+			b.WriteString("!err;")
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, p)
+		if relErr != nil {
+			return nil
+		}
+		if rel == "." {
+			return nil
+		}
+
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			b.WriteString(filepath.ToSlash(rel))
+			b.WriteString("!info;")
+			return nil
+		}
+
+		b.WriteString(filepath.ToSlash(rel))
+		b.WriteByte('|')
+		b.WriteString(strconv.FormatInt(info.ModTime().UnixNano(), 10))
+		b.WriteByte('|')
+		b.WriteString(strconv.FormatInt(info.Size(), 10))
+		b.WriteByte(';')
+		return nil
+	})
+	if err != nil {
+		return "walk-error:" + err.Error()
+	}
+
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:16])
 }

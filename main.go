@@ -65,7 +65,15 @@ type App struct {
 	indexETag   string
 	publicFS    fs.FS
 	vendorETags map[string]string // /vendor/... 路径 -> 内容 ETag
+
+	// 快照自动刷新：目录或文件变动后无需重启，下一次请求即重建。
+	scanSem   chan struct{} // 容量 1，保证同一时刻只有一次扫描
+	lastProbe atomic.Pointer[time.Time]
 }
+
+// watchInterval 是两次磁盘变更探测之间的最小间隔。
+// 设得比文件系统时间戳精度略大，避免刚写入的文件被误判为"未变化"。
+const watchInterval = 700 * time.Millisecond
 
 func loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -167,6 +175,7 @@ func newApp(blogDir string, cfg Config) (*App, error) {
 		indexHTML: indexHTML,
 		indexETag: `"` + hex.EncodeToString(sum[:16]) + `"`,
 		publicFS:  publicFS,
+		scanSem:   make(chan struct{}, 1),
 	}
 	app.vendorETags, err = buildVendorETags(publicFS)
 	if err != nil {
@@ -218,10 +227,14 @@ func (a *App) routes() http.Handler {
 }
 
 func (a *App) reload() (*Snapshot, error) {
+	// 先取指纹再扫描：若扫描期间目录又变动，指纹会比实际内容旧，
+	// 下一次 refreshIfChanged 就能感知到差异并再次重建，不会漏掉更新。
+	fp := diskFingerprint(a.root)
 	snap, err := scanBlog(a.root)
 	if err != nil {
 		return nil, err
 	}
+	snap.Fingerprint = fp
 	a.snapshot.Store(snap)
 	return snap, nil
 }
@@ -231,6 +244,46 @@ func (a *App) currentSnapshot() *Snapshot {
 		return snap
 	}
 	return &Snapshot{}
+}
+
+// refreshIfChanged 在磁盘内容变化时重建快照，并返回最新快照。
+//
+// 快照原本只在启动和 POST /reload 时构建，因此新增/删除/改名文章后必须重启
+// 服务才能看到。这里在每次读取前做一次廉价的存活探测（遍历目录收集 mtime 与
+// 大小），只有探测结果与快照记录不一致时才真正重扫；正常情况下只是一次目录遍历，
+// 且受 watchInterval 节流。
+func (a *App) refreshIfChanged() *Snapshot {
+	cur := a.currentSnapshot()
+
+	// 节流：刚探测过就直接返回，避免高频请求反复遍历磁盘。
+	if last := a.lastProbe.Load(); last != nil && time.Since(*last) < watchInterval {
+		return cur
+	}
+	now := time.Now()
+	a.lastProbe.Store(&now)
+
+	if diskFingerprint(a.root) == cur.Fingerprint {
+		return cur
+	}
+
+	// 串行化扫描：同一时刻只让一个请求重建，其余请求拿锁后直接读最新快照。
+	a.scanSem <- struct{}{}
+	defer func() { <-a.scanSem }()
+
+	latest := a.currentSnapshot()
+	fp := diskFingerprint(a.root)
+	if fp == latest.Fingerprint {
+		return latest // 已经有其他请求完成重建
+	}
+
+	snap, err := scanBlog(a.root)
+	if err != nil {
+		log.Printf("⚠️ 自动重扫博客目录失败: %v", err)
+		return latest
+	}
+	snap.Fingerprint = fp
+	a.snapshot.Store(snap)
+	return snap
 }
 
 func (a *App) handleConfig(w http.ResponseWriter, r *http.Request) {
@@ -245,7 +298,10 @@ func (a *App) handleConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleTree(w http.ResponseWriter, r *http.Request) {
-	snap := a.currentSnapshot()
+	// 目录树随磁盘变化，禁止浏览器或代理缓存。
+	w.Header().Set("Cache-Control", "no-store")
+	// 自动感知目录变化，新增/改名/删除文章无需重启服务。
+	snap := a.refreshIfChanged()
 	writeJSON(w, map[string]interface{}{
 		"rootDir":  a.root,
 		"children": snap.Tree,
@@ -253,6 +309,8 @@ func (a *App) handleTree(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleFile(w http.ResponseWriter, r *http.Request) {
+	// 文章内容随时可能被编辑，避免浏览器复用旧响应。
+	w.Header().Set("Cache-Control", "no-store")
 	filePath := r.URL.Query().Get("path")
 	if filePath == "" {
 		http.Error(w, `{"error":"缺少 path 参数"}`, http.StatusBadRequest)

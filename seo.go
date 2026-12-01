@@ -31,7 +31,7 @@ func (a *App) handleArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snap := a.currentSnapshot()
+	snap := a.refreshIfChanged()
 	var meta *ArticleMeta
 	for i := range snap.Articles {
 		if snap.Articles[i].RelPath == rel {
@@ -115,7 +115,7 @@ func (a *App) handleSitemap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snap := a.currentSnapshot()
+	snap := a.refreshIfChanged()
 	baseURL := requestBaseURL(r)
 	set := sitemapURLSet{Xmlns: "http://www.sitemaps.org/schemas/sitemap/0.9"}
 	for _, article := range snap.Articles {

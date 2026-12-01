@@ -43,7 +43,7 @@ func (a *App) handleFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snap := a.currentSnapshot()
+	snap := a.refreshIfChanged()
 	baseURL := requestBaseURL(r)
 	channel := rssChannel{
 		Title:         sanitizeXMLText(a.cfg.BlogName),

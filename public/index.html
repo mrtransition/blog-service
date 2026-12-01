@@ -2044,7 +2044,8 @@
             async function loadTree() {
                 try {
                     treeContainer.innerHTML = '<div class="empty-tree"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>加载中…</div>';
-                    const res = await fetch(API_TREE);
+                    // cache: 'no-store' 确保拿到的是最新目录，避免浏览器缓存旧快照
+                    const res = await fetch(API_TREE, { cache: 'no-store' });
                     if (!res.ok) throw new Error(`请求失败 (${res.status})`);
                     const data = await res.json();
                     if (data.error) throw new Error(data.error);
@@ -2098,15 +2099,71 @@
                 }
             });
 
+            // 切回页面时静默同步目录树。
+            //
+            // 读者常在编辑器里新建/改名文章后切回浏览器，此时目录已经变化。
+            // 后端会在检测到磁盘变动时自动重建快照，这里只需重新拉一次目录，
+            // 不必让用户手动刷新页面或重启服务。
+            async function syncTreeIfVisible() {
+                if (document.visibilityState !== 'visible') return;
+                const before = articleCount;
+                const beforePaths = collectPaths(treeData);
+                try {
+                    const res = await fetch(API_TREE, { cache: 'no-store' });
+                    if (!res.ok) return;
+                    const data = await res.json();
+                    if (data.error) return;
+
+                    const children = data.children || [];
+                    const afterPaths = collectPaths(children);
+                    // 路径集合完全一致时无需重绘，避免打断阅读位置
+                    if (before === countArticles(children) && samePathSet(beforePaths, afterPaths)) return;
+
+                    treeData = children;
+                    articleCount = countArticles(children);
+                    sidebarMeta.textContent = `共 ${articleCount} 篇`;
+                    buildTreeDOM(treeData, treeContainer);
+                    // 目录重建后恢复当前文章的高亮
+                    highlightActiveNode(currentFilePath);
+                } catch (e) {
+                    /* 静默失败，不打扰阅读 */
+                }
+            }
+
+            function collectPaths(nodes, out) {
+                out = out || [];
+                if (!nodes) return out;
+                for (const node of nodes) {
+                    if (node.path) out.push(node.path);
+                    if (node.children) collectPaths(node.children, out);
+                }
+                return out;
+            }
+
+            function samePathSet(a, b) {
+                if (a.length !== b.length) return false;
+                const set = new Set(a);
+                return b.every(p => set.has(p));
+            }
+
             async function initApp() {
                 // 与首屏脚本保持一致，恢复左侧目录栏的收起状态
                 setSidebarCollapsed(readStored(SIDEBAR_STATE_KEY) === '1', false);
                 applyContentWidth(readStored(WIDTH_STATE_KEY), false);
                 updateFullscreenUI();
                 initFileTooltip();
+                attachTreeSync();
                 await loadBlogConfig();
                 loadTree();
                 updateBreadcrumb([]);
+            }
+
+            function attachTreeSync() {
+                // 从其他窗口/标签页切回时同步
+                document.addEventListener('visibilitychange', () => {
+                    if (document.visibilityState === 'visible') syncTreeIfVisible();
+                });
+                window.addEventListener('focus', () => syncTreeIfVisible());
             }
 
             // defer 脚本在 DOMContentLoaded 前按顺序执行，等渲染库就绪后再初始化
